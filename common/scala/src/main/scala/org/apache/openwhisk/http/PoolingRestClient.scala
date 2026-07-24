@@ -27,7 +27,9 @@ import org.apache.pekko.http.scaladsl.unmarshalling._
 import org.apache.pekko.stream.scaladsl.{Flow, _}
 import org.apache.pekko.stream.{KillSwitches, QueueOfferResult}
 import org.apache.openwhisk.common.PekkoLogging
+import org.apache.openwhisk.core.zio.ZioRuntime
 import spray.json._
+import zio.{Ref, ZIO}
 
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -40,6 +42,21 @@ import scala.util.{Failure, Success, Try}
  * results. It is built on pekko-http host-level connection pools; compared to single requests, it saves some time
  * on each request because it doesn't need to look up the pool corresponding to the host. It is also easier to add an
  * extra queueing mechanism.
+ *
+ * IMPLEMENTATION NOTE (ZIO 2 migration):
+ *   The public API of this class is deliberately unchanged — the constructor
+ *   signature, `request`, `requestJson`, `shutdown`, and the companion
+ *   `mkRequest`/`mkJsonRequest` all return the same Future-based shapes they
+ *   did under the Pekko-Streams-only implementation, and sub-classes
+ *   (`CouchDbRestClient`, `PekkoContainerClient`, `ElasticSearchRestClient`)
+ *   compile unchanged.
+ *
+ *   Internally the enqueue path, shutdown state, and error dispatch are now
+ *   expressed as ZIO effects run through `ZioRuntime`. The pool `Flow`, the
+ *   `KillSwitch`, and the terminal `Sink.foreach` that completes response
+ *   promises remain Pekko-Streams — the underlying pool is a Pekko-HTTP
+ *   artifact and there is no benefit to bridging it purely for its own sake.
+ *   See `20260724_log.md` §6 for the rationale.
  */
 class PoolingRestClient(
   protocol: String,
@@ -74,8 +91,13 @@ class PoolingRestClient(
   // Additional queue in case all connections are busy. Should hardly ever be
   // filled in practice but can be useful, e.g., in tests starting many
   // asynchronous requests in a very short period of time.
+  //
+  // Materialised eagerly so the pool is warm by the time `request` is called.
+  // Materialised value: `((requestQueue, killSwitch), sinkCompletion)`,
+  // exactly as before the migration — the enqueue path below still relies on
+  // the synchronous `BoundedSourceQueue.offer` returning a QueueOfferResult.
   private val ((requestQueue, killSwitch), sinkCompletion) = Source
-    .queue(queueSize)
+    .queue[(HttpRequest, Promise[HttpResponse])](queueSize)
     .via(httpFlow.getOrElse(pool))
     .viaMat(KillSwitches.single)(Keep.both)
     .toMat(Sink.foreach({
@@ -88,6 +110,31 @@ class PoolingRestClient(
 
   sinkCompletion.onComplete(_ => shutdown())
 
+  // ZIO-owned shutdown state. We use a ZIO `Ref` for the closed flag so that
+  // concurrent shutdown observers (the `sinkCompletion.onComplete` callback
+  // and any explicit `shutdown()` call) go through the same effectful,
+  // atomic transition. `unsafeRun` on a `Ref.make` is cheap and one-shot.
+  private val closedRef: Ref[Boolean] = ZioRuntime.unsafeRun(Ref.make(false))
+
+  /**
+   * Enqueue one item. This is a ZIO effect so the offer decision, the
+   * translation from Pekko's `QueueOfferResult` into a Scala `Try[Unit]`, and
+   * the closed-flag check all live in one place — much easier to reason about
+   * than the original nested match.
+   */
+  private def enqueue(request: HttpRequest, promise: Promise[HttpResponse]): ZIO[Any, Throwable, Unit] =
+    closedRef.get.flatMap {
+      case true =>
+        ZIO.fail(new Exception("Request queue was closed."))
+      case false =>
+        ZIO.attempt(requestQueue.offer(request -> promise)).flatMap {
+          case QueueOfferResult.Enqueued    => ZIO.unit
+          case QueueOfferResult.Dropped     => ZIO.fail(new Exception("Request queue is full."))
+          case QueueOfferResult.QueueClosed => ZIO.fail(new Exception("Request queue was closed."))
+          case QueueOfferResult.Failure(f)  => ZIO.fail(f)
+        }
+    }
+
   /**
    * Execute an HttpRequest on the underlying connection pool.
    *
@@ -99,14 +146,11 @@ class PoolingRestClient(
   def request(futureRequest: Future[HttpRequest]): Future[HttpResponse] = futureRequest.flatMap { request =>
     val promise = Promise[HttpResponse]
 
-    // When the future completes, we know whether the request made it
-    // through the queue.
-    requestQueue.offer(request -> promise) match {
-      case QueueOfferResult.Enqueued    => promise.future
-      case QueueOfferResult.Dropped     => Future.failed(new Exception("Request queue is full."))
-      case QueueOfferResult.QueueClosed => Future.failed(new Exception("Request queue was closed."))
-      case QueueOfferResult.Failure(f)  => Future.failed(f)
-    }
+    // Run the enqueue effect. On success we return the promise's future so
+    // the caller waits for the pool to complete it; on failure we surface the
+    // typed error as a failed Future — same shape as the original.
+    val enqueued: Future[Unit] = ZioRuntime.unsafeRunToFuture(enqueue(request, promise))
+    enqueued.flatMap(_ => promise.future)
   }
 
   /**
@@ -133,6 +177,12 @@ class PoolingRestClient(
     }
 
   def shutdown(): Future[Unit] = {
+    // Flip the closed flag exactly once, then tear down the Pekko-Streams
+    // half. `closedRef.set` is idempotent, but the outer `killSwitch.shutdown`
+    // and `requestQueue.complete` calls are already idempotent as-is on
+    // Pekko-Streams (they no-op after the first call, modulo the
+    // IllegalStateException below that the original also handled).
+    ZioRuntime.unsafeFork(closedRef.set(true))
     killSwitch.shutdown()
     Try(requestQueue.complete()).recover {
       case t: IllegalStateException => logging.warn(this, t.getMessage)

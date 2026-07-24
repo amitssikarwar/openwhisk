@@ -151,6 +151,13 @@ dependencies {
     api "org.apache.pekko:pekko-grpc-runtime_${gradle.scala.depVersion}:${gradle.pekko_grpc.version}"
     api "org.apache.pekko:pekko-stream_${gradle.scala.depVersion}:${gradle.pekko.version}"
 
+    // ZIO 2 — used internally by MessageFeed and PoolingRestClient.
+    // Public facades of both classes remain Pekko-actor / Future-based; ZIO is
+    // an implementation detail. See 20260724_log.md.
+    api "dev.zio:zio_${gradle.scala.depVersion}:2.1.19"
+    api "dev.zio:zio-streams_${gradle.scala.depVersion}:2.1.19"
+    api "dev.zio:zio-interop-reactivestreams_${gradle.scala.depVersion}:2.0.2"
+
     // Constraints for transitive dependencies to address security vulnerabilities
     constraints {
         api("com.squareup.okhttp3:okhttp:4.9.2")

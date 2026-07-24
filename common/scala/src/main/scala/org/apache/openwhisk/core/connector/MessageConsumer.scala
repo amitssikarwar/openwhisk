@@ -20,7 +20,6 @@ package org.apache.openwhisk.core.connector
 import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.concurrent.Future
-import scala.concurrent.blocking
 import scala.concurrent.duration._
 import scala.util.Failure
 import org.apache.kafka.clients.consumer.CommitFailedException
@@ -28,6 +27,8 @@ import org.apache.pekko.actor.FSM
 import org.apache.pekko.pattern.pipe
 import org.apache.openwhisk.common.Logging
 import org.apache.openwhisk.common.TransactionId
+import org.apache.openwhisk.core.zio.ZioRuntime
+import zio.ZIO
 
 trait MessageConsumer {
 
@@ -170,27 +171,60 @@ class MessageFeed(description: String,
   startWith(Idle, MessageFeed.NoData)
   initialize()
 
-  private implicit val ec = context.system.dispatchers.lookup("dispatchers.kafka-dispatcher")
+  // The fill effect runs on ZIO's blocking pool (semantically equivalent to
+  // the old `dispatchers.kafka-dispatcher` context). We still `pipeTo(self)` so
+  // that `FillCompleted` is delivered on the actor thread and the FSM
+  // continues to be the single writer of `outstandingMessages` and
+  // `handlerCapacity`.
+  //
+  // The `ec` here is only needed by `pipeTo` / the `.andThen`/`.recover`
+  // wrappers below — it is *not* the execution context that runs the blocking
+  // peek/commit; that runs on ZIO's blocking pool.
+  private implicit val ec = context.dispatcher
+
+  /**
+   * ZIO effect that performs one blocking long-poll + commit cycle.
+   *
+   * Failures are folded into an empty `FillCompleted` (preserving the
+   * "recover to empty batch" behaviour of the original Pekko implementation),
+   * and any exception is logged first with the same messages as before.
+   */
+  private def fillEffect: ZIO[Any, Nothing, FillCompleted] =
+    ZIO
+      .attemptBlocking {
+        // Grab next batch of messages and commit offsets immediately
+        // essentially marking the activation as having satisfied "at most once"
+        // semantics (this is the point at which the activation is considered started).
+        // If the commit fails, then messages peeked are peeked again on the next poll.
+        // While the commit is synchronous and will block until it completes, at steady
+        // state with enough buffering (i.e., maxPipelineDepth > maxPeek), the latency
+        // of the commit should be masked.
+        val records = consumer.peek(longPollDuration)
+        consumer.commit()
+        FillCompleted(records.toSeq)
+      }
+      .tapError {
+        case e: CommitFailedException =>
+          ZIO.succeed(logging.error(this, s"failed to commit $description consumer offset: $e"))
+        case e: Throwable =>
+          ZIO.succeed(logging.error(this, s"exception while pulling new $description records: $e"))
+      }
+      .catchAll(_ => ZIO.succeed(FillCompleted(Seq.empty)))
 
   private def fillPipeline(): Unit = {
     if (outstandingMessages.size <= pipelineFillThreshold) {
-      Future {
-        blocking {
-          // Grab next batch of messages and commit offsets immediately
-          // essentially marking the activation as having satisfied "at most once"
-          // semantics (this is the point at which the activation is considered started).
-          // If the commit fails, then messages peeked are peeked again on the next poll.
-          // While the commit is synchronous and will block until it completes, at steady
-          // state with enough buffering (i.e., maxPipelineDepth > maxPeek), the latency
-          // of the commit should be masked.
-          val records = consumer.peek(longPollDuration)
-          consumer.commit()
-          FillCompleted(records.toSeq)
-        }
-      }.andThen {
+      // ZioRuntime.unsafeRunToFuture returns a CancelableFuture[FillCompleted]
+      // which is a Scala Future — `.pipeTo(self)` works unchanged.
+      // The `.andThen`/`.recover` wrappers from the original are unnecessary
+      // because fillEffect already logs and recovers; kept as a safety net so
+      // no path can leave the actor without a FillCompleted reply.
+      ZioRuntime
+        .unsafeRunToFuture(fillEffect)
+        .andThen {
           case Failure(e: CommitFailedException) =>
             logging.error(this, s"failed to commit $description consumer offset: $e")
-          case Failure(e: Throwable) => logging.error(this, s"exception while pulling new $description records: $e")
+          case Failure(e: Throwable) =>
+            logging.error(this, s"exception while pulling new $description records: $e")
         }
         .recover {
           case _ => FillCompleted(Seq.empty)
