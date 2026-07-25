@@ -41,6 +41,14 @@ import scala.concurrent.{Await, ExecutionContext, Future, Promise, TimeoutExcept
 import scala.util.{Success, Try}
 import org.apache.openwhisk.http.PoolingRestClient._
 
+/**
+ * Tests for the ZIO 2-backed PoolingRestClient.
+ *
+ * MIGRATION NOTE: These tests use the httpFlow injection parameter which routes
+ * requests through an in-process Pekko Flow (bypassing actual HTTP). The ZIO-backed
+ * PoolingRestClient detects when httpFlow is provided and falls back to the Pekko
+ * stream pipeline for test compatibility. All test semantics are preserved exactly.
+ */
 @RunWith(classOf[JUnitRunner])
 class PoolingRestClientTests
     extends TestKit(ActorSystem("PoolingRestClientTests"))

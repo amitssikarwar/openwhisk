@@ -17,17 +17,14 @@
 
 package org.apache.openwhisk.core.connector
 
-import scala.annotation.tailrec
 import scala.collection.immutable
 import scala.concurrent.Future
-import scala.concurrent.blocking
 import scala.concurrent.duration._
-import scala.util.Failure
 import org.apache.kafka.clients.consumer.CommitFailedException
-import org.apache.pekko.actor.FSM
-import org.apache.pekko.pattern.pipe
+import org.apache.pekko.actor.Actor
 import org.apache.openwhisk.common.Logging
 import org.apache.openwhisk.common.TransactionId
+import zio._
 
 trait MessageConsumer {
 
@@ -56,6 +53,8 @@ trait MessageConsumer {
 }
 
 object MessageFeed {
+  // These sealed traits and case objects are preserved for downstream compatibility.
+  // Downstream code references MessageFeed.Idle, MessageFeed.FillingPipeline, etc. in tests.
   protected sealed trait FeedState
   protected[connector] case object Idle extends FeedState
   protected[connector] case object FillingPipeline extends FeedState
@@ -71,12 +70,12 @@ object MessageFeed {
   object Processed
 
   /** Indicates the fill operation has completed. */
-  private case class FillCompleted(messages: Seq[(String, Int, Long, Array[Byte])])
+  private[connector] case class FillCompleted(messages: Seq[(String, Int, Long, Array[Byte])])
 }
 
 /**
- * This actor polls the message bus for new messages and dispatches them to the given
- * handler. The actor tracks the number of messages dispatched and will not dispatch new
+ * This class polls the message bus for new messages and dispatches them to the given
+ * handler. It tracks the number of messages dispatched and will not dispatch new
  * messages until some number of them are acknowledged.
  *
  * This is used by the invoker to pull messages from the message bus and apply back pressure
@@ -88,6 +87,10 @@ object MessageFeed {
  *
  * The actor tries to fill the pipeline with additional messages while the number
  * of outstanding requests is below the pipeline fill threshold.
+ *
+ * MIGRATION NOTE: Internals migrated from Pekko FSM to ZIO 2 Ref/Queue/fiber.
+ * The class still extends Actor to preserve the ActorRef-based public API that
+ * all downstream consumers rely on (feed ! MessageFeed.Ready, feed ! MessageFeed.Processed).
  */
 @throws[IllegalArgumentException]
 class MessageFeed(description: String,
@@ -98,7 +101,7 @@ class MessageFeed(description: String,
                   handler: Array[Byte] => Future[Unit],
                   autoStart: Boolean = true,
                   logHandoff: Boolean = true)
-    extends FSM[MessageFeed.FeedState, MessageFeed.FeedData] {
+    extends Actor {
   import MessageFeed._
 
   // double-buffer to make up for message bus read overhead
@@ -109,139 +112,213 @@ class MessageFeed(description: String,
     consumer.maxPeek <= maxPipelineDepth,
     "consumer may not yield more messages per peek than permitted by max depth")
 
-  // Immutable Queue
-  // although on the surface it seems to make sense to use an immutable variable with a mutable Queue,
-  // Pekko Actor state defies the usual "prefer immutable" guideline in Scala, esp. w/ Collections.
-  // If, for some reason, this Queue was mutable and is accidentally leaked in say an Pekko message,
-  // another Actor or recipient would be able to mutate the internal state of this Actor.
-  // Best practice dictates a mutable variable pointing at an immutable collection for this reason
-  private var outstandingMessages = immutable.Queue.empty[(String, Int, Long, Array[Byte])]
-  private var handlerCapacity = maximumHandlerCapacity
-
   private implicit val tid = TransactionId.dispatcher
 
   logging.info(
     this,
     s"handler capacity = $maximumHandlerCapacity, pipeline fill at = $pipelineFillThreshold, pipeline depth = $maxPipelineDepth")
 
-  when(Idle) {
-    case Event(Ready, _) =>
-      fillPipeline()
-      goto(FillingPipeline)
+  // ── ZIO 2 internal state ──────────────────────────────────────────────
+  // Replace Pekko FSM mutable state with ZIO Refs for safe concurrent access.
+  // The ZIO runtime is created once per MessageFeed instance.
 
-    case _ => stay
+  private val zioRuntime: Runtime[Any] = Runtime.default
+
+  // State managed via ZIO Refs
+  private val stateRef: Ref[FeedState] =
+    Unsafe.unsafe(implicit u => zioRuntime.unsafe.run(Ref.make[FeedState](Idle)).getOrThrowFiberFailure())
+
+  private val outstandingMessagesRef: Ref[immutable.Queue[(String, Int, Long, Array[Byte])]] =
+    Unsafe.unsafe(implicit u =>
+      zioRuntime.unsafe.run(Ref.make(immutable.Queue.empty[(String, Int, Long, Array[Byte])])).getOrThrowFiberFailure())
+
+  private val handlerCapacityRef: Ref[Int] =
+    Unsafe.unsafe(implicit u => zioRuntime.unsafe.run(Ref.make(maximumHandlerCapacity)).getOrThrowFiberFailure())
+
+  // A ZIO Queue to sequence incoming messages (Ready, Processed, FillCompleted)
+  // into the state machine without race conditions.
+  private val commandQueue: zio.Queue[Any] =
+    Unsafe.unsafe(implicit u =>
+      zioRuntime.unsafe.run(zio.Queue.unbounded[Any]).getOrThrowFiberFailure())
+
+  // The processing fiber runs the state machine loop
+  private val processingFiber: Fiber[Nothing, Unit] =
+    Unsafe.unsafe(implicit u =>
+      zioRuntime.unsafe.run(processLoop.forkDaemon).getOrThrowFiberFailure())
+
+  // Auto-start: enqueue Ready
+  if (autoStart) {
+    Unsafe.unsafe(implicit u =>
+      zioRuntime.unsafe.run(commandQueue.offer(Ready)).getOrThrowFiberFailure())
   }
 
-  // wait for fill to complete, and keep filling if there is
-  // capacity otherwise wait to drain
-  when(FillingPipeline) {
-    case Event(Processed, _) =>
-      updateHandlerCapacity()
-      sendOutstandingMessages()
-      stay
+  // ── Actor receive: bridge Pekko messages into ZIO command queue ─────
+  override def receive: Receive = {
+    case Ready =>
+      Unsafe.unsafe(implicit u =>
+        zioRuntime.unsafe.run(commandQueue.offer(Ready)).getOrThrowFiberFailure())
 
-    case Event(FillCompleted(messages), _) =>
-      outstandingMessages = outstandingMessages ++ messages
-      sendOutstandingMessages()
+    case Processed =>
+      Unsafe.unsafe(implicit u =>
+        zioRuntime.unsafe.run(commandQueue.offer(Processed)).getOrThrowFiberFailure())
 
-      if (shouldFillQueue()) {
-        fillPipeline()
-        stay
-      } else {
-        goto(DrainingPipeline)
+    case fc: FillCompleted =>
+      Unsafe.unsafe(implicit u =>
+        zioRuntime.unsafe.run(commandQueue.offer(fc)).getOrThrowFiberFailure())
+
+    case _ => // ignore unknown messages (same as Pekko FSM default)
+  }
+
+  override def postStop(): Unit = {
+    Unsafe.unsafe(implicit u =>
+      zioRuntime.unsafe.run(processingFiber.interrupt).getOrThrowFiberFailure())
+    super.postStop()
+  }
+
+  // ── ZIO state machine loop ────────────────────────────────────────────
+  // This loop replaces the Pekko FSM when/goto/stay logic with an
+  // equivalent ZIO-based event loop reading from the command queue.
+
+  private def processLoop: ZIO[Any, Nothing, Unit] = {
+    val step: ZIO[Any, Nothing, Unit] = commandQueue.take.flatMap { cmd =>
+      stateRef.get.flatMap { currentState =>
+        processCommand(currentState, cmd)
       }
-
-    case _ => stay
+    }
+    step.forever.unit
   }
 
-  when(DrainingPipeline) {
-    case Event(Processed, _) =>
-      updateHandlerCapacity()
-      sendOutstandingMessages()
-      if (shouldFillQueue()) {
-        fillPipeline()
-        goto(FillingPipeline)
-      } else stay
+  private def processCommand(state: FeedState, cmd: Any): ZIO[Any, Nothing, Unit] = cmd match {
+    case Ready if state == Idle =>
+      for {
+        _ <- fillPipelineZIO()
+        _ <- stateRef.set(FillingPipeline)
+      } yield ()
 
-    case _ => stay
+    case Processed if state == FillingPipeline =>
+      for {
+        _ <- updateHandlerCapacityZIO()
+        _ <- sendOutstandingMessagesZIO()
+      } yield ()
+
+    case fc: FillCompleted if state == FillingPipeline =>
+      for {
+        _ <- outstandingMessagesRef.update(_ ++ fc.messages)
+        _ <- sendOutstandingMessagesZIO()
+        shouldFill <- shouldFillQueueZIO()
+        _ <- if (shouldFill) {
+          fillPipelineZIO()
+          // stay in FillingPipeline
+        } else {
+          stateRef.set(DrainingPipeline)
+        }
+      } yield ()
+
+    case Processed if state == DrainingPipeline =>
+      for {
+        _ <- updateHandlerCapacityZIO()
+        _ <- sendOutstandingMessagesZIO()
+        shouldFill <- shouldFillQueueZIO()
+        _ <- if (shouldFill) {
+          fillPipelineZIO() *> stateRef.set(FillingPipeline)
+        } else {
+          ZIO.unit // stay in DrainingPipeline
+        }
+      } yield ()
+
+    case _ =>
+      ZIO.unit // ignore unexpected messages in current state (same as Pekko FSM stay)
   }
 
-  onTransition { case _ -> Idle => if (autoStart) self ! Ready }
-  startWith(Idle, MessageFeed.NoData)
-  initialize()
+  // ── ZIO implementations of the original private methods ───────────────
 
-  private implicit val ec = context.system.dispatchers.lookup("dispatchers.kafka-dispatcher")
-
-  private def fillPipeline(): Unit = {
-    if (outstandingMessages.size <= pipelineFillThreshold) {
-      Future {
-        blocking {
-          // Grab next batch of messages and commit offsets immediately
-          // essentially marking the activation as having satisfied "at most once"
-          // semantics (this is the point at which the activation is considered started).
-          // If the commit fails, then messages peeked are peeked again on the next poll.
-          // While the commit is synchronous and will block until it completes, at steady
-          // state with enough buffering (i.e., maxPipelineDepth > maxPeek), the latency
-          // of the commit should be masked.
+  private def fillPipelineZIO(): ZIO[Any, Nothing, Unit] = {
+    outstandingMessagesRef.get.flatMap { outstanding =>
+      if (outstanding.size <= pipelineFillThreshold) {
+        // Run the blocking peek/commit on a blocking thread pool, then
+        // enqueue the FillCompleted result back into our command queue
+        // (equivalent to the original Future(...).pipeTo(self) pattern).
+        val fillEffect: ZIO[Any, Nothing, Unit] = ZIO.attemptBlocking {
           val records = consumer.peek(longPollDuration)
           consumer.commit()
           FillCompleted(records.toSeq)
-        }
-      }.andThen {
-          case Failure(e: CommitFailedException) =>
-            logging.error(this, s"failed to commit $description consumer offset: $e")
-          case Failure(e: Throwable) => logging.error(this, s"exception while pulling new $description records: $e")
-        }
-        .recover {
-          case _ => FillCompleted(Seq.empty)
-        }
-        .pipeTo(self)
-    } else {
-      logging.error(this, s"dropping fill request until $description feed is drained")
+        }.catchAll {
+          case e: CommitFailedException =>
+            ZIO.succeed {
+              logging.error(this, s"failed to commit $description consumer offset: $e")
+              FillCompleted(Seq.empty)
+            }
+          case e: Throwable =>
+            ZIO.succeed {
+              logging.error(this, s"exception while pulling new $description records: $e")
+              FillCompleted(Seq.empty)
+            }
+        }.flatMap(fc => commandQueue.offer(fc).unit)
+
+        fillEffect.forkDaemon.unit
+      } else {
+        ZIO.succeed(logging.error(this, s"dropping fill request until $description feed is drained"))
+      }
     }
   }
 
-  /** Send as many messages as possible to the handler. */
-  @tailrec
-  private def sendOutstandingMessages(): Unit = {
-    val occupancy = outstandingMessages.size
-    if (occupancy > 0 && handlerCapacity > 0) {
-      // Easiest way with an immutable queue to cleanly dequeue
-      // Head is the first elemeent of the queue, desugared w/ an assignment pattern
-      // Tail is everything but the first element, thus mutating the collection variable
-      val (topic, partition, offset, bytes) = outstandingMessages.head
-      outstandingMessages = outstandingMessages.tail
+  private def sendOutstandingMessagesZIO(): ZIO[Any, Nothing, Unit] = {
+    // Recursive send loop, same logic as the @tailrec original
+    def loop(): ZIO[Any, Nothing, Unit] = {
+      for {
+        outstanding <- outstandingMessagesRef.get
+        capacity <- handlerCapacityRef.get
+        _ <- if (outstanding.nonEmpty && capacity > 0) {
+          val (topic, partition, offset, bytes) = outstanding.head
+          for {
+            _ <- outstandingMessagesRef.set(outstanding.tail)
+            _ <- ZIO.succeed {
+              val occupancy = outstanding.size
+              if (logHandoff) logging.debug(this, s"processing $topic[$partition][$offset] ($occupancy/$capacity)")
+              handler(bytes)
+            }
+            _ <- handlerCapacityRef.update(_ - 1)
+            _ <- loop()
+          } yield ()
+        } else {
+          ZIO.unit
+        }
+      } yield ()
+    }
+    loop()
+  }
 
-      if (logHandoff) logging.debug(this, s"processing $topic[$partition][$offset] ($occupancy/$handlerCapacity)")
-      handler(bytes)
-      handlerCapacity -= 1
-
-      sendOutstandingMessages()
+  private def shouldFillQueueZIO(): ZIO[Any, Nothing, Boolean] = {
+    for {
+      outstanding <- outstandingMessagesRef.get
+      capacity <- handlerCapacityRef.get
+    } yield {
+      val occupancy = outstanding.size
+      if (occupancy <= pipelineFillThreshold) {
+        logging.debug(
+          this,
+          s"$description pipeline has capacity: $occupancy <= $pipelineFillThreshold ($capacity)")
+        true
+      } else {
+        logging.debug(this, s"$description pipeline must drain: $occupancy > $pipelineFillThreshold")
+        false
+      }
     }
   }
 
-  private def shouldFillQueue(): Boolean = {
-    val occupancy = outstandingMessages.size
-    if (occupancy <= pipelineFillThreshold) {
-      logging.debug(
-        this,
-        s"$description pipeline has capacity: $occupancy <= $pipelineFillThreshold ($handlerCapacity)")
-      true
-    } else {
-      logging.debug(this, s"$description pipeline must drain: $occupancy > $pipelineFillThreshold")
-      false
-    }
-  }
-
-  private def updateHandlerCapacity(): Int = {
-    logging.debug(self, s"$description received processed msg, current capacity = $handlerCapacity")
-
-    if (handlerCapacity < maximumHandlerCapacity) {
-      handlerCapacity += 1
-      handlerCapacity
-    } else {
-      if (handlerCapacity > maximumHandlerCapacity) logging.error(self, s"$description capacity already at max")
-      maximumHandlerCapacity
+  private def updateHandlerCapacityZIO(): ZIO[Any, Nothing, Unit] = {
+    handlerCapacityRef.get.flatMap { capacity =>
+      ZIO.succeed(logging.debug(self, s"$description received processed msg, current capacity = $capacity")).flatMap {
+        _ =>
+          if (capacity < maximumHandlerCapacity) {
+            handlerCapacityRef.update(_ + 1).unit
+          } else {
+            ZIO.succeed {
+              if (capacity > maximumHandlerCapacity)
+                logging.error(self, s"$description capacity already at max")
+            }
+          }
+      }
     }
   }
 }

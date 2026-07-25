@@ -61,6 +61,11 @@ dependencies {
     api "org.apache.pekko:pekko-http-core_${gradle.scala.depVersion}:${gradle.pekko_http.version}"
     api "org.apache.pekko:pekko-http-spray-json_${gradle.scala.depVersion}:${gradle.pekko_http.version}"
 
+    // ZIO 2 dependencies (for migrated MessageFeed and PoolingRestClient internals)
+    api "dev.zio:zio_${gradle.scala.depVersion}:${gradle.zio.version}"
+    api "dev.zio:zio-streams_${gradle.scala.depVersion}:${gradle.zio.version}"
+    api "dev.zio:zio-http_${gradle.scala.depVersion}:${gradle.zio_http.version}"
+
     api "org.apache.pekko:pekko-connectors-file_${gradle.scala.depVersion}:${gradle.pekko_kafka.version}"
 
     api "ch.qos.logback:logback-classic:1.3.15"
